@@ -1,5 +1,10 @@
 import { AIError, TransportError } from "../schema/index.js"
-import type { ChannelCheckpoint, ChannelObservation, WebSocketChannelDriver } from "../route/transport/index.js"
+import type {
+  ChannelCheckpoint,
+  ChannelCreate,
+  ChannelObservation,
+  WebSocketChannelDriver,
+} from "../route/transport/index.js"
 import { Effect, Option, Schema } from "effect"
 import * as ProviderShared from "./shared.js"
 import { OpenResponses } from "./open-responses.js"
@@ -24,8 +29,11 @@ export interface DriverInput {
   readonly id: string
   readonly name: string
   readonly request: Readonly<Record<string, unknown>>
-  readonly message: string
-  readonly base: WebSocketChannelDriver
+  readonly base: (
+    create: ChannelCreate,
+    frame: string,
+    event: OpenResponses.Event,
+  ) => Effect.Effect<ChannelObservation, AIError>
   readonly continuation?: Shape
 }
 
@@ -79,6 +87,8 @@ const comparable = (value: unknown) => {
       name: value.name,
       arguments: json(value.arguments),
     }
+  if (value.type === "custom_tool_call")
+    return { type: value.type, call_id: value.call_id, name: value.name, input: value.input }
   if (value.type === "reasoning")
     return {
       type: value.type,
@@ -89,8 +99,16 @@ const comparable = (value: unknown) => {
 }
 
 const invariant = (request: Readonly<Record<string, unknown>>) => {
-  const { type: _type, input: _input, previous_response_id: _previousResponseID, ...rest } = request
-  return rest
+  const {
+    type: _type,
+    input: _input,
+    previous_response_id: _previousResponseID,
+    max_output_tokens: maxOutputTokens,
+    ...rest
+  } = request
+  // The budget bounds this response, not the chain, so its value may change. Its presence is chain state:
+  // a delta that omits it inherits the checkpoint value, so removing it needs a full request.
+  return maxOutputTokens === undefined ? rest : { ...rest, max_output_tokens: true }
 }
 
 const incremental = (
@@ -157,7 +175,7 @@ export const driver = (input: DriverInput): WebSocketChannelDriver => {
             ProviderShared.eventError(input.id, `Invalid ${input.name} WebSocket event`, frame, cause),
           ),
         )
-        const observation = yield* input.base.observe(create, frame)
+        const observation = yield* input.base(create, frame, event)
         if (event.type === "response.output_item.done" && event.item) output.push(event.item)
         if (observation.type === "provider-failure") {
           const rejection = code(event)

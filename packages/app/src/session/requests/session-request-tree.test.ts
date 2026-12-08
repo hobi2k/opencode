@@ -2,18 +2,21 @@ import { describe, expect, test } from "bun:test"
 import type { FormInfo, PermissionRequest, SessionInfo } from "@opencode/client/promise"
 import { sessionPermissionRequest, sessionFormRequest, sessionTreeIDs } from "@/session/requests/session-request-tree"
 
+// SAFETY: the request tree reads only a session's id and parentID.
 const session = (input: { id: string; parentID?: string }) =>
   ({
     id: input.id,
     parentID: input.parentID,
   }) as SessionInfo
 
+// SAFETY: the request tree reads only a permission's id and sessionID.
 const permission = (id: string, sessionID: string) =>
   ({
     id,
     sessionID,
   }) as PermissionRequest
 
+// SAFETY: the request tree reads only a form's id, sessionID, and metadata kind.
 const question = (id: string, sessionID: string) =>
   ({
     id,
@@ -52,6 +55,31 @@ const search = (id: string, sessionID: string) => ({
 })
 
 describe("sessionPermissionRequest", () => {
+  const siblings = [
+    session({ id: "root" }),
+    session({ id: "first", parentID: "root" }),
+    session({ id: "second", parentID: "root" }),
+  ]
+
+  test("keeps the shown request when a request arrives in an earlier session of the tree", () => {
+    const shown = sessionPermissionRequest(siblings, { second: [permission("perm-second", "second")] }, "root")
+    expect(shown?.id).toBe("perm-second")
+
+    const requests = { first: [permission("perm-first", "first")], second: [permission("perm-second", "second")] }
+    expect(sessionPermissionRequest(siblings, requests, "root", undefined, shown?.id)?.id).toBe("perm-second")
+    expect(sessionPermissionRequest(siblings, { first: requests.first }, "root", undefined, shown?.id)?.id).toBe(
+      "perm-first",
+    )
+  })
+
+  test("drops the shown request once it is filtered out or outside the tree", () => {
+    const requests = { root: [permission("perm-root", "root")], other: [permission("perm-other", "other")] }
+    expect(sessionPermissionRequest(tree, requests, "root", (item) => item.id !== "perm-other", "perm-other")?.id).toBe(
+      "perm-root",
+    )
+    expect(sessionPermissionRequest(tree, requests, "root", undefined, "perm-other")?.id).toBe("perm-root")
+  })
+
   const both = { root: [permission("perm-root", "root")], child: [permission("perm-child", "child")] }
 
   test.each([
@@ -94,6 +122,11 @@ describe("sessionFormRequest", () => {
       undefined,
     ],
     ["finds web search consent in a nested child session", { child: [search("search", "child")] }, "search"],
+    [
+      "finds an MCP elicitation in the current session",
+      { root: [{ ...question("mcp", "root"), metadata: { kind: "mcp-elicitation", server: "release" } }] },
+      "mcp",
+    ],
     [
       "keeps web search ahead of a later question",
       { root: [search("search", "root"), question("q", "root")] },

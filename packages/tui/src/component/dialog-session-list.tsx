@@ -3,7 +3,7 @@ import path from "path"
 import type { SessionInfo } from "@opencode/client"
 import { Project } from "@opencode/schema/project"
 import { TextAttributes, type RGBA } from "@opentui/core"
-import { useDialog } from "../ui/dialog"
+import { DIALOG_LIST_INSET, useDialog } from "../ui/dialog"
 import { DialogSelect } from "../ui/dialog-select"
 import { useRoute } from "../context/route"
 import { useData } from "../context/data"
@@ -19,7 +19,8 @@ import { Spinner } from "./spinner"
 import { errorMessage } from "../util/error"
 import { useSessionTabs } from "../context/session-tabs"
 import { useStorage } from "../context/storage"
-import { useConfig } from "../config"
+import { useConfig, useNewDesigns } from "../config"
+import { parseSessionID } from "@opencode/util/session-mention"
 import { withTimestampedFallback } from "@opencode/util/session-title-fallback"
 import { projectName } from "../util/project"
 import { useLocation } from "../context/location"
@@ -33,6 +34,7 @@ export function DialogSessionList() {
   const local = useLocal()
   const sessionTabs = useSessionTabs()
   const config = useConfig().data
+  const newDesigns = useNewDesigns()
   const toast = useToast()
   const activeLocation = useLocation()
   const [filter, setFilter] = createSignal("")
@@ -59,21 +61,32 @@ export function DialogSessionList() {
         if (!data.location.info(location)) await data.location.sync(location)
         const current = data.location.info(location)
         if (!current) throw new Error("Location unavailable")
-        const response = await client.api.session.list({
-          ...(allProjects
-            ? {}
-            : current.project.id === Project.ID.global
-              ? { directory: current.directory }
-              : {
-                  project: current.project.id,
-                  subpath: path.relative(current.project.directory, current.directory).replaceAll("\\", "/"),
-                }),
-          ...(query ? { search: query } : {}),
-          limit: 50,
-          order: "desc",
-          parentID: null,
-        })
-        return { query, allProjects, sessions: response.data, error: undefined }
+        const exactID = parseSessionID(query)
+        const [listed, exact] = await Promise.all([
+          client.api.session.list({
+            ...(allProjects
+              ? {}
+              : current.project.id === Project.ID.global
+                ? { directory: current.directory }
+                : {
+                    project: current.project.id,
+                    subpath: path.relative(current.project.directory, current.directory).replaceAll("\\", "/"),
+                  }),
+            ...(query ? { search: query } : {}),
+            limit: 50,
+            order: "desc",
+            parentID: null,
+            archived: false,
+          }),
+          exactID
+            ? client.api.session
+                .get({ sessionID: exactID })
+                .then((session) => (session.id === exactID ? session : undefined))
+                .catch(() => undefined)
+            : Promise.resolve(undefined),
+        ])
+        const sessions = exact ? [exact, ...listed.data.filter((session) => session.id !== exact.id)] : listed.data
+        return { query, allProjects, sessions, error: undefined }
       } catch (error) {
         // A transient transport failure must degrade search, not crash the TUI
         // through the root ErrorBoundary when the errored resource is read.
@@ -84,18 +97,27 @@ export function DialogSessionList() {
 
   const currentSessionID = createMemo(() => (route.data.type === "session" ? route.data.sessionID : undefined))
   const localSessions = createMemo(() => {
-    const query = filter().trim().toLowerCase()
+    const raw = filter().trim()
+    const query = raw.toLowerCase()
+    const exactID = parseSessionID(raw)
+    if (exactID) {
+      const exact = data.session.get(exactID)
+      if (exact) return [exact]
+    }
     const current = data.location.info(pickerLocation())
     const sessions = data.session
       .list()
       .filter(
         (session) =>
-          allProjects() ||
-          (session.projectID === current?.project.id && session.location.directory === current.directory),
+          session.time.archived === undefined &&
+          (allProjects() ||
+            (session.projectID === current?.project.id && session.location.directory === current.directory)),
       )
     if (!query) return sessions
     return sessions.filter(
-      (session) => !session.parentID && withTimestampedFallback(session).toLowerCase().includes(query),
+      (session) =>
+        !session.parentID &&
+        (withTimestampedFallback(session).toLowerCase().includes(query) || session.id.toLowerCase().includes(query)),
     )
   })
   const sessions = createMemo(() => {
@@ -140,9 +162,11 @@ export function DialogSessionList() {
 
   const options = createMemo(() => {
     const today = new Date().toDateString()
+    const exactID = parseSessionID(filter().trim())
+    const visible = (session: SessionInfo) => !session.parentID || session.id === exactID
     const sessionMap = new Map(
       sessions()
-        .filter((session) => !session.parentID)
+        .filter(visible)
         .map((session) => [session.id, session]),
     )
     const pinned = sessionTabs.enabled() ? [] : local.session.pinned().filter((sessionID) => sessionMap.has(sessionID))
@@ -182,7 +206,7 @@ export function DialogSessionList() {
     }
 
     const remaining = sessions()
-      .filter((session) => !session.parentID && !pinnedSet.has(session.id))
+      .filter((session) => visible(session) && !pinnedSet.has(session.id))
       .map((session) => {
         const date = new Date(session.time.updated).toDateString()
         return option(session, date === today ? "Today" : date)
@@ -206,9 +230,15 @@ export function DialogSessionList() {
           </Show>
         </box>
       }
+      searchInTitle
+      titlePlaceholder={
+        !allProjects() && currentProjectName() ? `Search sessions in ${currentProjectName()}` : "Search sessions"
+      }
       options={options()}
       skipFilter={true}
       current={currentSessionID()}
+      focusCurrent={false}
+      preserveSelection
       onFilter={(query) => {
         setFilter(query)
         setSearch(query)
@@ -226,14 +256,14 @@ export function DialogSessionList() {
         },
       ]}
       emptyView={
-        <box paddingLeft={4} paddingRight={4}>
+        <box paddingLeft={DIALOG_LIST_INSET} paddingRight={DIALOG_LIST_INSET}>
           <text fg={searchState().error ? theme.text.feedback.error.base : theme.text.muted}>
             {searchState().message}
           </text>
         </box>
       }
       noMatchView={
-        <box paddingLeft={4} paddingRight={4}>
+        <box paddingLeft={DIALOG_LIST_INSET} paddingRight={DIALOG_LIST_INSET}>
           <text fg={searchState().error ? theme.text.feedback.error.base : theme.text.muted}>
             {searchState().message}
           </text>
@@ -241,6 +271,8 @@ export function DialogSessionList() {
       }
       onMove={() => setToDelete(undefined)}
       onSelect={(option) => {
+        const selected = sessions().find((session) => session.id === option.value)
+        if (selected) activeLocation.set(selected.location)
         route.navigate({ type: "session", sessionID: option.value })
         dialog.clear()
       }}
@@ -281,12 +313,15 @@ export function DialogSessionList() {
         {
           command: "session.rename",
           title: "rename",
-          onTrigger: (option: { value: string; title: string }) =>
-            DialogSessionRename.show(dialog, option.value, option.title),
+          onTrigger: (option: { value: string }) => {
+            // The row title may be the delete confirmation prompt, so prefill from the session itself.
+            const session = sessions().find((session) => session.id === option.value)
+            DialogSessionRename.show(dialog, option.value, session && withTimestampedFallback(session))
+          },
         },
       ]}
       footerHints={[
-        ...quickSwitchFooterHints(),
+        ...(newDesigns() ? [] : quickSwitchFooterHints()),
         { title: allProjects() ? "current directory" : "all projects", label: "ctrl+a", side: "right" },
       ]}
     />
